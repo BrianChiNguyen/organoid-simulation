@@ -216,7 +216,7 @@ export default function App() {
     <div style={rootStyle}>
       
       <div style={headerStyle}>
-        Organoid Simulation
+        Organoid Simulation (Phan-Lab @UNSW)
       </div>
 
       <div style={contentWrapperStyle}>
