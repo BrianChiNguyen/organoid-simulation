@@ -1,7 +1,6 @@
 import * as THREE from 'three'
 
 const YOUNG_MODULUS = 5.0; // Stiffness in kPa
-const RADIUS = 2.0;        // Original organoid radius
 
 export const getProbeDir = (altitude, azimuth) => {
   const phi = THREE.MathUtils.degToRad(90 - altitude)
@@ -17,65 +16,60 @@ export const calculateForceAtProbe = (
   currentPhase, probeDir, contractOrientation, contractPortion, 
   beatAmplitude, anchorsEnabled, anchorDir
 ) => {
-  const projection = probeDir.dot(contractOrientation)
-
-  const normalizedProj = Math.max(-1, Math.min(1, projection)) 
-  const gradient = (normalizedProj + 1.0) / 2.0 
-  const bottomMultiplier = (1 - contractPortion) * 2.0
-  const topMultiplier = contractPortion * 2.0
-  const sideMultiplier = bottomMultiplier + gradient * (topMultiplier - bottomMultiplier)
-
-  // --- ANCHOR DAMPING ---
+  // 1. Calculate anchor boundary damping
   let damping = 1.0;
   if (anchorsEnabled && anchorDir) {
     const alignment = Math.abs(probeDir.dot(anchorDir));
     damping = 1.0 - Math.pow(alignment, 8);
   }
 
-  const contractionFactor = beatAmplitude * currentPhase * sideMultiplier * damping
-  const scaleParallel = 1.0 - contractionFactor
-  const scalePerpendicular = 1.0 / Math.sqrt(Math.max(scaleParallel, 0.001))
-
-  const vParallel = contractOrientation.clone().multiplyScalar(projection)
-  const vPerpendicular = probeDir.clone().sub(vParallel)
-
-  vParallel.multiplyScalar(scaleParallel)
-  vPerpendicular.multiplyScalar(scalePerpendicular)
-
-  const vDeformed = vParallel.clone().add(vPerpendicular)
-  const displacementVec = vDeformed.clone().sub(probeDir)
+  // 2. Determine the True Global Force Vector at this exact millisecond
+  const forceMag = -(beatAmplitude * currentPhase * 2) * damping;
+  const trueForceVec = contractOrientation.clone().multiplyScalar(forceMag);
   
-  // --- STRESS CALCULATION (kPa) ---
-  const deltaL = displacementVec.dot(probeDir);
-  const strain = deltaL / RADIUS;
-  const stress = YOUNG_MODULUS * strain;
+  // 3. Linear Projection Assumption: 
+  // The probe measures the exact mathematical dot product of the 3D force vector along its 1D axis.
+  const linearProjection = probeDir.dot(trueForceVec);
+  
+  // 4. Scale to kPa for the UI Graphs
+  const stress_kPa = linearProjection * (YOUNG_MODULUS / 2.0);
 
-  return stress;
+  return stress_kPa;
 }
 
 export const calculateEstimatedForce = (f1, f2, f3, dir1, dir2, dir3, prevOrient) => {
-  const weight1 = f1 * Math.abs(f1);
-  const weight2 = f2 * Math.abs(f2);
-  const weight3 = f3 * Math.abs(f3);
+  // 1. Construct the 3x3 Projection Matrix from our Probe Directions
+  const P = new THREE.Matrix3();
+  P.set(
+    dir1.x, dir1.y, dir1.z,
+    dir2.x, dir2.y, dir2.z,
+    dir3.x, dir3.y, dir3.z
+  );
 
-  const axisVec = new THREE.Vector3()
-    .addScaledVector(dir1, weight1)
-    .addScaledVector(dir2, weight2)
-    .addScaledVector(dir3, weight3);
-
-  let newOrientation = prevOrient.clone(); 
-
-  if (axisVec.lengthSq() > 0.00001) {
-    const calculatedDir = axisVec.normalize();
-    if (calculatedDir.dot(prevOrient) < 0) {
-      calculatedDir.negate();
-    }
-    newOrientation.copy(calculatedDir);
+  // Check for coplanar probes (determinant near 0)
+  const det = P.determinant();
+  if (Math.abs(det) < 0.0001) {
+    return { resultantMagnitude: 0, derivedOrientation: prevOrient, estimatedTotalContraction: 0 };
   }
 
-  const rmsForce = Math.sqrt((f1 * f1 + f2 * f2 + f3 * f3) / 3.0);
-  const estimatedTotalContraction = -rmsForce * 2.85; 
-  const resultantMagnitude = Math.abs(estimatedTotalContraction);
+  // 2. Invert the Matrix (P^-1)
+  const P_inv = new THREE.Matrix3().copy(P).invert();
+
+  // 3. Apply the inverted matrix to our scalar stress readings
+  const readings = new THREE.Vector3(f1, f2, f3);
+  const estimatedForceVector = readings.applyMatrix3(P_inv);
+
+  let resultantMagnitude = estimatedForceVector.length();
+  let newOrientation = prevOrient.clone(); 
+
+  if (resultantMagnitude > 0.00001) {
+    // Because the primary force is a contraction (negative), the raw mathematical vector points inwards.
+    // We negate it to extract the outward axis of orientation (perfectly matching the white arrows).
+    newOrientation.copy(estimatedForceVector.clone().negate().normalize());
+  }
+
+  // 4. Calibrate the magnitude back to the True Force baseline
+  const estimatedTotalContraction = -resultantMagnitude / (YOUNG_MODULUS / 2.0); 
 
   return { resultantMagnitude, derivedOrientation: newOrientation, estimatedTotalContraction };
 }
